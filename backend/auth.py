@@ -1,6 +1,7 @@
 import secrets
+from datetime import datetime, timezone
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, g, jsonify, request
 from flask_jwt_extended import (
     current_user,
     get_jwt,
@@ -9,19 +10,27 @@ from flask_jwt_extended import (
     unset_jwt_cookies,
     verify_jwt_in_request,
 )
-from flask_jwt_extended.exceptions import JWTExtendedException
+from flask_jwt_extended.exceptions import CSRFError, JWTExtendedException
+from jwt.exceptions import InvalidTokenError
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 
 from backend import bcrypt, db, jwt
 from backend.auth_utils import (
     SESSION_EXP_CLAIM,
     SESSION_ID_CLAIM,
     create_session_access_token,
+    credential_stamp,
     get_session_expires_at,
     is_session_expired,
     utc_now,
 )
-from backend.db_models import AuthBlocklist, LinkAccessType, User
+from backend.db_models import AuthBlocklist, Calculation, LinkAccessType, User
+from backend.security import (
+    limited,
+    locally_revoked,
+    revoke_local,
+)
 
 auth = Blueprint("auth", __name__)
 
@@ -51,9 +60,44 @@ def admin_forbidden_response():
 
 
 def ensure_admin():
-    if current_user is None or not current_user.is_admin:
+    g.actor = current_user.id
+    if not current_user.is_admin:
         return admin_forbidden_response()
+    if request.method not in {"GET", "HEAD"}:
+        if current_app.config["READ_ONLY_DEV"]:
+            return jsonify(
+                message="Account changes are disabled in development", code="read_only"
+            ), 403
+        data = request.get_json(silent=True)
+        password = data.get("admin_password") if isinstance(data, dict) else None
+        blocked = limited("confirmation", current_user.id, 15)
+        if blocked:
+            return blocked
+        if not password_matches(current_user, password):
+            return jsonify(
+                message="Confirm your administrator password",
+                code="confirmation_required",
+            ), 403
     return None
+
+
+def valid_text(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def password_matches(user, password):
+    if not valid_text(password) or not 1 <= len(password.encode()) <= 72:
+        return False
+    return bcrypt.check_password_hash(
+        user.password if user else current_app.extensions["dummy_password_hash"],
+        password,
+    )
 
 
 def parse_link_access_type(value: object) -> LinkAccessType:
@@ -79,17 +123,31 @@ def require_bool(data: dict, field: str, default: bool | None = None) -> bool:
     return value
 
 
+def valid_password(password) -> bool:
+    return valid_text(password) and len(password) >= 12 and len(password.encode()) <= 72
+
+
 def hash_password(password: str) -> str:
     return bcrypt.generate_password_hash(password).decode("utf-8")
 
 
 def generate_password() -> str:
-    return secrets.token_urlsafe(10)
+    return secrets.token_urlsafe(18)
 
 
 def revoke_token(*, jwt_data: dict, reason: str, revoke_session: bool = False) -> None:
-    prune_expired_blocklist()
     expires_at = get_session_expires_at(jwt_data) or utc_now()
+    if not revoke_session:
+        expires_at = min(
+            expires_at, datetime.fromtimestamp(jwt_data["exp"], timezone.utc)
+        )
+    if current_app.config["READ_ONLY_DEV"]:
+        # Local JWTs have a separate signing key. Never write them to the shared DB.
+        revoke_local(
+            jwt_data[SESSION_ID_CLAIM if revoke_session else "jti"], expires_at
+        )
+        return
+    prune_expired_blocklist()
     user_id = jwt_data.get("sub")
     block_entry = AuthBlocklist(
         jti=None if revoke_session else jwt_data["jti"],
@@ -112,8 +170,16 @@ def revoke_token(*, jwt_data: dict, reason: str, revoke_session: bool = False) -
 
     if existing is None:
         db.session.add(block_entry)
-
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        # Concurrent requests can rotate the same token.
+        db.session.rollback()
+        if (
+            revoke_session
+            or not AuthBlocklist.query.filter_by(jti=jwt_data["jti"]).first()
+        ):
+            raise
 
 
 @jwt.user_identity_loader
@@ -128,7 +194,12 @@ def user_identity_lookup(user):
 @jwt.user_lookup_loader
 def user_lookup_callback(_jwt_header, jwt_data):
     identity = jwt_data["sub"]
-    return User.query.filter_by(id=identity).one_or_none()
+    user = User.query.filter_by(id=identity).one_or_none()
+    if user and secrets.compare_digest(
+        jwt_data.get("credential", ""), credential_stamp(user)
+    ):
+        return user
+    return None
 
 
 @jwt.token_in_blocklist_loader
@@ -138,6 +209,11 @@ def token_in_blocklist_callback(_jwt_header, jwt_data):
 
     jti = jwt_data.get("jti")
     session_id = jwt_data.get(SESSION_ID_CLAIM)
+
+    if not jti or not session_id:
+        return True
+    if current_app.config["READ_ONLY_DEV"]:
+        return locally_revoked(jti, session_id)
 
     blocked = AuthBlocklist.query.filter(
         AuthBlocklist.expires_at >= utc_now(),
@@ -164,12 +240,20 @@ def expired_token_callback(_jwt_header, _jwt_payload):
 
 @jwt.invalid_token_loader
 def invalid_token_callback(reason):
-    return jsonify({"message": "Invalid token", "code": "invalid_token", "detail": reason}), 422
+    return jsonify(
+        {"message": "Invalid token", "code": "invalid_token", "detail": reason}
+    ), 422
 
 
 @jwt.unauthorized_loader
 def unauthorized_callback(reason):
-    return jsonify({"message": "Authentication required", "code": "auth_required", "detail": reason}), 401
+    return jsonify(
+        {
+            "message": "Authentication required",
+            "code": "auth_required",
+            "detail": reason,
+        }
+    ), 401
 
 
 @jwt.user_lookup_error_loader
@@ -179,18 +263,32 @@ def user_lookup_error_callback(_jwt_header, _jwt_payload):
 
 @jwt.needs_fresh_token_loader
 def needs_fresh_token_callback(_jwt_header, _jwt_payload):
-    return jsonify({"message": "Fresh authentication required", "code": "fresh_token_required"}), 401
+    return jsonify(
+        {"message": "Fresh authentication required", "code": "fresh_token_required"}
+    ), 401
 
 
 @auth.route("/api/login", methods=["POST"])
 def login():
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(message="Expected a JSON object"), 400
     username = data.get("username")
     password = data.get("password")
-    if not username or not password:
+    if (
+        not valid_text(username)
+        or not 1 <= len(username) <= 255
+        or not valid_text(password)
+        or not 1 <= len(password.encode()) <= 72
+    ):
         return jsonify({"message": "Missing credentials"}), 400
     user = User.query.filter_by(username=username).one_or_none()
-    if not user or not bcrypt.check_password_hash(user.password, password):
+    blocked = limited(
+        "account", user.id if user else "unknown:" + username.strip().casefold(), 10
+    )
+    if blocked:
+        return blocked
+    if not password_matches(user, password) or not user:
         return jsonify({"message": "Invalid credentials"}), 401
     access_token, access_exp, session_exp, _session_id = create_session_access_token(
         identity=user,
@@ -217,7 +315,11 @@ def login_check():
             "user_id": current_user.id,
             "username": current_user.username,
             "org": current_user.org,
-            "link_access_type": current_user.link_access_type.value,
+            "link_access": current_user.link_access,
+            "link_access_type": current_user.link_access_type.value
+            if current_user.link_access
+            else None,
+            "calculation_access": False,
             "is_admin": current_user.is_admin,
             "exp": jwt_data["exp"],
             "session_exp": jwt_data.get(SESSION_EXP_CLAIM),
@@ -229,7 +331,9 @@ def login_check():
 @jwt_required()
 def token_info():
     jwt_data = get_jwt()
-    return jsonify({"exp": jwt_data["exp"], "session_exp": jwt_data.get(SESSION_EXP_CLAIM)})
+    return jsonify(
+        {"exp": jwt_data["exp"], "session_exp": jwt_data.get(SESSION_EXP_CLAIM)}
+    )
 
 
 @auth.route("/api/logout", methods=["POST"])
@@ -239,7 +343,9 @@ def logout():
         jwt_data = get_jwt()
         if jwt_data:
             revoke_token(jwt_data=jwt_data, reason="logout", revoke_session=True)
-    except JWTExtendedException:
+    except CSRFError:
+        raise
+    except (JWTExtendedException, InvalidTokenError):
         pass
 
     response = jsonify({"message": "Logout successful"})
@@ -265,16 +371,20 @@ def create_user():
     if forbidden is not None:
         return forbidden
 
-    data = request.get_json(silent=True) or {}
-    username = (data.get("username") or "").strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(message="Expected a JSON object"), 400
+    if not valid_text(data.get("username")) or not valid_text(data.get("org", "BUT")):
+        return jsonify(message="Invalid username or org"), 400
+    username = data["username"].strip()
     requested_password = data.get("password")
-    org = (data.get("org") or "BUT").strip()
+    org = data.get("org", "BUT").strip()
     should_generate_password = data.get("generate_password") is True
 
-    if not username:
-        return jsonify({"message": "Username is required"}), 400
-    if not org:
-        return jsonify({"message": "Org is required"}), 400
+    if not 1 <= len(username) <= 255:
+        return jsonify({"message": "Invalid username length"}), 400
+    if not 1 <= len(org) <= 10:
+        return jsonify({"message": "Organization must be 1 to 10 characters"}), 400
     if User.query.filter_by(username=username).one_or_none() is not None:
         return jsonify({"message": "Username already exists"}), 409
 
@@ -283,8 +393,10 @@ def create_user():
 
     generated_password = generate_password() if should_generate_password else None
     password = generated_password or requested_password or ""
-    if not password:
-        return jsonify({"message": "Password is required"}), 400
+    if not valid_password(password):
+        return jsonify(
+            message="Password must have at least 12 characters and at most 72 bytes"
+        ), 400
 
     try:
         link_access = require_bool(data, "link_access", default=False)
@@ -308,6 +420,7 @@ def create_user():
     db.session.add(user)
     db.session.commit()
 
+    g.created_id = user.id
     response = {"message": "User created", "user": serialize_user(user)}
     if generated_password is not None:
         response["generated_password"] = generated_password
@@ -325,13 +438,17 @@ def update_user(user_id: int):
     if user is None:
         return jsonify({"message": "User not found"}), 404
 
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(message="Expected a JSON object"), 400
 
     username = data.get("username")
     if username is not None:
+        if not valid_text(username):
+            return jsonify(message="Invalid username"), 400
         username = username.strip()
-        if not username:
-            return jsonify({"message": "Username is required"}), 400
+        if not 1 <= len(username) <= 255:
+            return jsonify({"message": "Username must be 1 to 255 characters"}), 400
         existing = User.query.filter_by(username=username).one_or_none()
         if existing is not None and existing.id != user.id:
             return jsonify({"message": "Username already exists"}), 409
@@ -339,9 +456,11 @@ def update_user(user_id: int):
 
     org = data.get("org")
     if org is not None:
+        if not valid_text(org):
+            return jsonify(message="Invalid org"), 400
         org = org.strip()
-        if not org:
-            return jsonify({"message": "Org is required"}), 400
+        if not 1 <= len(org) <= 10:
+            return jsonify({"message": "Organization must be 1 to 10 characters"}), 400
         user.org = org
 
     if "link_access" in data:
@@ -374,8 +493,10 @@ def update_user(user_id: int):
 
     password = data.get("password")
     if password is not None:
-        if not isinstance(password, str) or not password:
-            return jsonify({"message": "Password cannot be empty"}), 400
+        if not valid_password(password):
+            return jsonify(
+                message="Password must have at least 12 characters and at most 72 bytes"
+            ), 400
         user.password = hash_password(password)
 
     db.session.commit()
@@ -418,6 +539,9 @@ def delete_user(user_id: int):
         return jsonify({"message": "User not found"}), 404
     if user.id == current_user.id:
         return jsonify({"message": "You cannot delete your own account"}), 400
+
+    if Calculation.query.filter_by(user_id=user.id).first() is not None:
+        return jsonify(message="Account has archived calculations"), 409
 
     db.session.delete(user)
     db.session.commit()

@@ -1,111 +1,107 @@
-from pathlib import PurePosixPath
+"""Public map layers and authenticated dry-wet data from the local radar API."""
+
+import re
 
 import requests
-from flask import Blueprint, Response, abort, jsonify, request
-
-from backend.app_config import CHMI_IMG_API
+from flask import Blueprint, Response, abort, current_app, jsonify, request
+from flask_jwt_extended import current_user, jwt_required
 
 chmi_img = Blueprint("chmi_img", __name__)
 
-
-def _sanitize_and_validate_filename(filename: str) -> str:
-    if filename is None:
-        abort(404)
-
-    filename = filename.lstrip("/")
-    if not filename:
-        abort(404)
-
-    if "\x00" in filename:
-        abort(404)
-
-    if "\\" in filename:
-        abort(404)
-
-    # basic abuse limits
-    if len(filename) > 2048:
-        abort(404)
-
-    p = PurePosixPath(filename)
-
-    if any(part in ("", ".", "..") for part in p.parts):
-        abort(404)
-
-    if len(p.parts) > 30:
-        abort(404)
-
-    return filename
+PRODUCTS = {
+    "maxz": "maxz",
+    "pseudocappi2km": "pseudocappi2km",
+    "merge1h": "merge1h",
+    "temperature": "temperature",
+    "tempchmi": "temperature",
+    "raincz": "raincz",
+    "rainsum": "rainsum",
+    "tempcz": "tempcz",
+}
+FUTURE_PRODUCTS = {"raincz", "rainsum", "tempcz", "drywet"}
+PNG = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,250}\.png", re.ASCII)
 
 
-def _proxy_list(upstream_path: str):
+def _get(path, params=None, stream=False):
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.get(
+            f"{current_app.config['CHMI_IMG_API']}/api/{path}",
+            params=params,
+            timeout=(2, 10),
+            allow_redirects=False,
+            stream=stream,
+        )
+
+
+def _error(status):
+    if status not in {400, 404, 429, 503}:
+        status = 502
+    return jsonify(error="Radar data unavailable"), status
+
+
+def _list(datatype):
+    product = PRODUCTS.get(datatype, datatype)
+    path = "drywet" if datatype == "drywet" else f"{product}/list"
+    params = {
+        key: request.args[key] for key in ("start", "end", "day") if key in request.args
+    }
     try:
-        res = requests.get(
-            f"{CHMI_IMG_API}{upstream_path}",
-            params=request.args,
-            timeout=10,
-        )
-        res.raise_for_status()
-        return jsonify(res.json()), 200
-    except requests.exceptions.RequestException as e:
-        return jsonify({"error": "Failed to fetch list", "details": str(e)}), 502
+        with _get(path, params=params) as upstream:
+            if upstream.status_code == 404 and product in FUTURE_PRODUCTS:
+                return jsonify([])
+            if upstream.status_code != 200:
+                return _error(upstream.status_code)
+            frames = upstream.json()
+            if not isinstance(frames, list):
+                return _error(502)
+            if datatype != "drywet":
+                for frame in frames:
+                    if not isinstance(frame, dict) or not isinstance(
+                        frame.get("url"), str
+                    ):
+                        return _error(502)
+                    filename = frame["url"].removeprefix(f"/{product}/")
+                    if not PNG.fullmatch(filename):
+                        return _error(502)
+                    frame["url"] = f"/{datatype}/{filename}"
+                    frame.pop("path", None)
+            return jsonify(frames)
+    except (requests.RequestException, ValueError):
+        return _error(502)
 
 
-def _proxy_file(upstream_prefix: str, filename: str):
-    filename = _sanitize_and_validate_filename(filename)
+@chmi_img.get("/api/<datatype>/list")
+def proxy_list(datatype):
+    if datatype not in PRODUCTS:
+        abort(404)
+    return _list(datatype)
 
+
+@chmi_img.get("/api/<datatype>/<filename>")
+def proxy_file(datatype, filename):
+    if datatype not in PRODUCTS or (
+        filename != "latest" and not PNG.fullmatch(filename)
+    ):
+        abort(404)
     try:
-        upstream_res = requests.get(
-            f"{CHMI_IMG_API}{upstream_prefix}{filename}",
-            stream=True,
-            timeout=10,
-        )
-
-        resp = Response(
-            upstream_res.iter_content(chunk_size=4096),
-            content_type=upstream_res.headers.get("Content-Type", "image/png"),
-            status=upstream_res.status_code,
-            headers={"X-Content-Type-Options": "nosniff"},
-        )
-
-        # Ensure we close the upstream connection after Flask finishes streaming
-        resp.call_on_close(upstream_res.close)
-        return resp
-
-    except requests.exceptions.RequestException as e:
-        return jsonify({"error": "Failed to fetch image", "details": str(e)}), 502
+        upstream = _get(f"{PRODUCTS[datatype]}/{filename}", stream=True)
+    except requests.RequestException:
+        return _error(502)
+    if (
+        upstream.status_code != 200
+        or upstream.headers.get("Content-Type", "").split(";")[0] != "image/png"
+    ):
+        upstream.close()
+        return _error(upstream.status_code)
+    response = Response(upstream.iter_content(chunk_size=65536), mimetype="image/png")
+    response.call_on_close(upstream.close)
+    return response
 
 
-@chmi_img.route("/api/maxz/list")
-# @jwt_required()
-def proxy_maxz_list():
-    return _proxy_list("/api/maxz/list")
-
-
-@chmi_img.route("/api/maxz/<path:filename>")
-# @jwt_required()
-def proxy_maxz_file(filename):
-    return _proxy_file("/api/maxz/", filename)
-
-
-@chmi_img.route("/api/pseudocappi2km/list")
-# @jwt_required()
-def proxy_pseudocappi2km_list():
-    return _proxy_list("/api/pseudocappi2km/list")
-
-
-@chmi_img.route("/api/pseudocappi2km/<path:filename>")
-# @jwt_required()
-def proxy_pseudocappi2km_file(filename):
-    return _proxy_file("/api/pseudocappi2km/", filename)
-
-
-@chmi_img.route("/api/merge1h/list")
-# @jwt_required()
-def proxy_merge1h_list():
-    return _proxy_list("/api/merge1h/list")
-
-
-@chmi_img.route("/api/merge1h/<path:filename>")
-# @jwt_required()
-def proxy_merge1h_file(filename):
-    return _proxy_file("/api/merge1h/", filename)
+@chmi_img.get("/api/drywet")
+@jwt_required()
+def proxy_drywet():
+    if not current_user.link_access:
+        return jsonify(error="Link access required"), 403
+    return _list("drywet")

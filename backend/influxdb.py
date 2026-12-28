@@ -1,553 +1,308 @@
+import math
+import re
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-import numpy as np
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import current_user, jwt_required
 from influxdb_client import InfluxDBClient
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+from werkzeug.exceptions import BadRequest
 
 from backend import db
-from backend.app_config import (
-    ORG,
-    TOKEN_INTERNAL_READ,
-    TOKEN_PUBLIC_READ,
-    URL_INTERNAL,
-    URL_PUBLIC,
-)
-from backend.db_models import LinkAccessType, User
+from backend.db_models import LinkAccessType
 from backend.db_models_cml import Link, Technology
 
-influxdb = Blueprint("influxb", __name__)
+influxdb = Blueprint("influxdb", __name__)
 
-client_public = InfluxDBClient(url=URL_PUBLIC, token=TOKEN_PUBLIC_READ, org=ORG)
-client_internal = InfluxDBClient(url=URL_INTERNAL, token=TOKEN_INTERNAL_READ, org=ORG)
-client_internal_activity = InfluxDBClient(
-    url=URL_INTERNAL,
-    token=TOKEN_INTERNAL_READ,
-    org=ORG,
-    timeout=30_000,
-)
-RAIN_ACTIVITY_PROBE_MINUTES = 30
-TEMP_ACTIVITY_PROBE_MINUTES = 120
+SIGNAL_FIELDS = {
+    "summit": ("PrijimanaUroven", None),
+    "summit_bt": ("PrijimanaUroven", None),
+    "ceragon_ip_10": ("PrijimanaUroven", "VysilaciVykon"),
+    "ceragon_ip_20": ("Signal", "Vysilany_Vykon"),
+    "ceragon_ip_50": ("Signal", "Vysilany_Vykon"),
+    "1s10": ("PrijimanaUroven", "Tx_Power_Act"),
+}
 
 
-def _flux_string(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def _parse_iso_datetime(value: str) -> datetime | None:
-    try:
-        normalized = value.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(normalized)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except ValueError:
-        return None
-
-
-@influxdb.route("/api/wsdata", methods=["POST"])
-# @jwt_required()
-def ws_data():
-    data = request.get_json()
-    start = data.get("start")
-    stop = data.get("stop")
-    gh_id = data.get("ghId")
-    if not start or not stop or not gh_id:
-        return jsonify({"error": "Missing start, stop, or ghId"}), 400
-    query = f"""
-        from(bucket: "chmi_data")
-        |> range(start: {start}, stop: {stop})
-        |> filter(fn: (r) =>
-        (r["_measurement"] == "T" or r["_measurement"] == "SRA10M") and r["_field"] == "{gh_id}")
-        """.strip()
-    try:
-        result = {"T": [], "SRA10M": []}
-        tables = client_public.query_api().query(query)
-        for table in tables:
-            for record in table.records:
-                point = {
-                    "time": record.get_time().isoformat(),
-                    "value": record.get_value(),
-                }
-                measurement = record.get_measurement()
-                if measurement in result:
-                    result[measurement].append(point)
-        return jsonify(result)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@influxdb.route("/api/cmldata", methods=["POST"])
-@jwt_required()
-def cml_data():
-    data = request.get_json()
-    start = data.get("start")
-    stop = data.get("stop")
-    ip_a = data.get("ipA")
-    ip_b = data.get("ipB")
-    tech = data.get("tech")
-    cml_id = data.get("cmlId")
-    if not start or not stop or not ip_a or not ip_b or not tech:
-        return jsonify({"error": "Missing start, stop, ip, or tech"}), 400
-    temp_query = f"""
-        from(bucket: "realtime_cbl")
-        |> range(start: {start}, stop: {stop})
-        |> filter(fn: (r) => r["_measurement"] == "{tech}")
-        |> filter(fn: (r) => r["_field"] == "Teplota")
-        |> filter(fn: (r) => r["agent_host"] == "{ip_a}" or r["agent_host"] == "{ip_b}")
-        |> aggregateWindow(every: 10m, fn: mean)
-        |> yield(name: "mean")
-        """.strip()
-    rain_intensity_query = f"""
-        from(bucket: "telcorain_output")
-        |> range(start: {start}, stop: {stop})
-        |> filter(fn: (r) => r["_measurement"] == "telcorain")
-        |> filter(fn: (r) => r["_field"] == "rain_intensity")
-        |> filter(fn: (r) => r["cml_id"] == "{cml_id}")
-        """.strip()
-    temp_pred_query = f"""
-        from(bucket: "telcorain_output")
-        |> range(start: {start}, stop: {stop})
-        |> filter(fn: (r) => r["_measurement"] == "telcotemp")
-        |> filter(fn: (r) => r["_field"] == "temperature")
-        |> filter(fn: (r) => r["cml_id"] == "{cml_id}")
-        |> filter(fn: (r) => r["side"] == "A" or r["side"] == "B")
-        |> pivot(rowKey:["_time"], columnKey: ["side"], valueColumn: "_value")
-        """.strip()
-    # define rsl and tsl queries for each tech
-    if tech == "summit" or tech == "summit_bt":
-        filter_string = f"""|> filter(fn: (r) => r["_field"] == "PrijimanaUroven")"""
-    elif tech == "ceragon_ip_10":
-        filter_string = f"""|> filter(fn: (r) => r["_field"] == "PrijimanaUroven" or r["_field"] == "VysilaciVykon")"""
-        rsl_string = "PrijimanaUroven"
-        tsl_string = "VysilaciVykon"
-    elif tech == "ceragon_ip_20" or tech == "ceragon_ip_50":
-        filter_string = f"""|> filter(fn: (r) => r["_field"] == "Signal" or r["_field"] == "Vysilany_Vykon")"""
-        rsl_string = "Signal"
-        tsl_string = "Vysilany_Vykon"
-    elif tech == "1s10":
-        filter_string = f"""|> filter(fn: (r) => r["_field"] == "PrijimanaUroven" or r["_field"] == "Tx_Power_Act")"""
-        rsl_string = "PrijimanaUroven"
-        tsl_string = "Tx_Power_Act"
-    trsl_query = f"""
-        from(bucket: "realtime_cbl")
-        |> range(start: {start}, stop: {stop})
-        |> filter(fn: (r) => r["_measurement"] == "{tech}")
-        {filter_string}
-        |> filter(fn: (r) => r["agent_host"] == "{ip_a}" or r["agent_host"] == "{ip_b}")
-        |> aggregateWindow(every: 10m, fn: mean)
-        |> yield(name: "mean")
-        """.strip()
-    try:
-        result = {
-            "temp_a": [],
-            "temp_b": [],
-            "rain_intensity": [],
-            "rain_intensity_time": [],
-            "temp_pred_a": [],
-            "temp_pred_b": [],
-            "temp_pred_time": [],
-        }
-        # temperatures first
-        tables = client_internal.query_api().query(temp_query)
-        for table in tables:
-            for record in table.records:
-                if ip_a == record.values.get("agent_host"):
-                    result["temp_a"].append(
-                        round(record.get_value(), 1)
-                        if record.get_value() is not None
-                        else None
-                    )
-                elif ip_b == record.values.get("agent_host"):
-                    result["temp_b"].append(
-                        round(record.get_value(), 1)
-                        if record.get_value() is not None
-                        else None
-                    )
-        # rain intensity
-        tables = client_internal.query_api().query(rain_intensity_query)
-        for table in tables:
-            for record in table.records:
-                result["rain_intensity"].append(
-                    round(record.get_value(), 1)
-                    if record.get_value() is not None
-                    else None
-                )
-                result["rain_intensity_time"].append(record.get_time().isoformat())
-        # temp pred
-
-        df = client_internal.query_api().query_data_frame(temp_pred_query)
-        if df is not None and not df.empty:
-            result["temp_pred_time"] = [t.isoformat() for t in df["_time"]]
-            result["temp_pred_a"] = (
-                [None if v is None else float(round(v, 1)) for v in df["A"]]
-                if "A" in df.columns
-                else []
-            )
-            result["temp_pred_b"] = (
-                [None if v is None else float(round(v, 1)) for v in df["B"]]
-                if "B" in df.columns
-                else []
-            )
-
-        # tsl and rsl second
-        tables = client_internal.query_api().query(trsl_query)
-        # summit (only rsl is used and since it is positive it is considered as trsl)
-        if tech in {"summit", "summit_bt"}:
-            trsl_a = []
-            trsl_b = []
-            result["time"] = []
-            for table in tables:
-                for record in table.records:
-                    if ip_a == record.values.get("agent_host"):
-                        trsl_a.append(
-                            round(record.get_value(), 1)
-                            if record.get_value() is not None
-                            else None
-                        )
-                        result["time"].append(record.get_time().isoformat())
-                    elif ip_b == record.values.get("agent_host"):
-                        trsl_b.append(
-                            round(record.get_value(), 1)
-                            if record.get_value() is not None
-                            else None
-                        )
-            result["trsl_a"] = trsl_a
-            result["trsl_b"] = trsl_b
-        # special case for cmls with 4 channels
-        elif (
-            (tech == "ceragon_ip_10" and len(tables) == 8)
-            or (tech == "ceragon_ip_20" and len(tables) == 8)
-            or (tech == "ceragon_ip_50" and len(tables) == 8)
-        ):
-            time = []
-            rsl_a = []
-            tsl_a = []
-            rsl_a2 = []
-            tsl_a2 = []
-            rsl_b = []
-            tsl_b = []
-            rsl_b2 = []
-            tsl_b2 = []
-            for table in tables:
-                for i, record in enumerate(table.records):
-                    if (
-                        ip_a == record.values.get("agent_host")
-                        and rsl_string == record.get_field()
-                        and "Port 1" in record.values.get("interface-name")
-                    ):
-                        rsl_a.append(record.get_value())
-                        time.append(record.get_time().isoformat())
-                    elif (
-                        ip_a == record.values.get("agent_host")
-                        and tsl_string == record.get_field()
-                        and "Port 1" in record.values.get("interface-name")
-                    ):
-                        tsl_a.append(record.get_value())
-                    elif (
-                        ip_a == record.values.get("agent_host")
-                        and rsl_string == record.get_field()
-                        and "Port 2" in record.values.get("interface-name")
-                    ):
-                        rsl_a2.append(record.get_value())
-                    elif (
-                        ip_a == record.values.get("agent_host")
-                        and tsl_string == record.get_field()
-                        and "Port 2" in record.values.get("interface-name")
-                    ):
-                        tsl_a2.append(record.get_value())
-
-                    elif (
-                        ip_b == record.values.get("agent_host")
-                        and rsl_string == record.get_field()
-                        and "Port 1" in record.values.get("interface-name")
-                    ):
-                        rsl_b.append(record.get_value())
-                    elif (
-                        ip_b == record.values.get("agent_host")
-                        and tsl_string == record.get_field()
-                        and "Port 1" in record.values.get("interface-name")
-                    ):
-                        tsl_b.append(record.get_value())
-                    elif (
-                        ip_b == record.values.get("agent_host")
-                        and rsl_string == record.get_field()
-                        and "Port 2" in record.values.get("interface-name")
-                    ):
-                        rsl_b2.append(record.get_value())
-                    elif (
-                        ip_b == record.values.get("agent_host")
-                        and tsl_string == record.get_field()
-                        and "Port 2" in record.values.get("interface-name")
-                    ):
-                        tsl_b2.append(record.get_value())
-            trsl_a = np.round(
-                np.array(tsl_a, dtype=np.float64) - np.array(rsl_a, dtype=np.float64), 1
-            )
-            trsl_b = np.round(
-                np.array(tsl_b, dtype=np.float64) - np.array(rsl_b, dtype=np.float64), 1
-            )
-            trsl_a2 = np.round(
-                np.array(tsl_a2, dtype=np.float64) - np.array(rsl_a2, dtype=np.float64),
-                1,
-            )
-            trsl_b2 = np.round(
-                np.array(tsl_b2, dtype=np.float64) - np.array(rsl_b2, dtype=np.float64),
-                1,
-            )
-            result["trsl_a"] = [None if np.isnan(x) else float(x) for x in trsl_a]
-            result["trsl_b"] = [None if np.isnan(x) else float(x) for x in trsl_b]
-            result["trsl_a2"] = [None if np.isnan(x) else float(x) for x in trsl_a2]
-            result["trsl_b2"] = [None if np.isnan(x) else float(x) for x in trsl_b2]
-            result["time"] = time
-        # rest of the cmls only have 2 channels and the logic is the same for all techs
-        else:
-            time = []
-            rsl_a = []
-            tsl_a = []
-            rsl_b = []
-            tsl_b = []
-            for table in tables:
-                for i, record in enumerate(table.records):
-                    if (
-                        ip_a == record.values.get("agent_host")
-                        and rsl_string == record.get_field()
-                    ):
-                        rsl_a.append(record.get_value())
-                        time.append(record.get_time().isoformat())
-                    elif (
-                        ip_a == record.values.get("agent_host")
-                        and tsl_string == record.get_field()
-                    ):
-                        tsl_a.append(record.get_value())
-                    elif (
-                        ip_b == record.values.get("agent_host")
-                        and rsl_string == record.get_field()
-                    ):
-                        rsl_b.append(record.get_value())
-                    elif (
-                        ip_b == record.values.get("agent_host")
-                        and tsl_string == record.get_field()
-                    ):
-                        tsl_b.append(record.get_value())
-            trsl_a = np.round(
-                np.array(tsl_a, dtype=np.float64) - np.array(rsl_a, dtype=np.float64), 1
-            )
-            trsl_b = np.round(
-                np.array(tsl_b, dtype=np.float64) - np.array(rsl_b, dtype=np.float64), 1
-            )
-            result["trsl_a"] = [None if np.isnan(x) else float(x) for x in trsl_a]
-            result["trsl_b"] = [None if np.isnan(x) else float(x) for x in trsl_b]
-            result["time"] = time
-        return jsonify(result)
-    except Exception as e:
-        print(e)
-        return jsonify({"error": str(e)}), 500
-
-
-@influxdb.route("/api/cmldatapublic", methods=["POST"])
-@jwt_required()
-def cml_data_public():
-    user: User = current_user
-
-    if user.link_access_type != LinkAccessType.BASIC:
-        return (
-            jsonify(
-                {"error": "Public CML data is only available for BASIC link access"}
-            ),
-            403,
+def init_clients(app):
+    config = app.config["INFLUXDB"]
+    for name in ("public", "internal", "activity"):
+        source = "public" if name == "public" else "internal"
+        app.extensions[f"influx_{name}"] = InfluxDBClient(
+            url=config[f"url_{source}"],
+            token=config[f"token_{source}_read"],
+            org=config["org"],
+            timeout=30000 if name == "activity" else 10000,
         )
 
-    data = request.get_json() or {}
-    start = data.get("start")
-    stop = data.get("stop")
-    cml_id = data.get("cmlId")
 
-    if not start or not stop or not cml_id:
-        return jsonify({"error": "Missing start, stop, or cmlId"}), 400
+class QueryFailed(Exception):
+    pass
 
-    link_exists = db.session.execute(
-        select(Link.id).where(Link.id == cml_id)
-    ).scalar_one_or_none()
 
-    if link_exists is None:
-        return jsonify({"error": f"Link with id {cml_id} not found"}), 404
-
-    rain_intensity_query = f"""
-        from(bucket: "telcorain_output")
-        |> range(start: {start}, stop: {stop})
-        |> filter(fn: (r) => r["_measurement"] == "telcorain")
-        |> filter(fn: (r) => r["_field"] == "rain_intensity")
-        |> filter(fn: (r) => r["cml_id"] == "{cml_id}")
-    """.strip()
-
-    temp_pred_query = f"""
-        from(bucket: "telcorain_output")
-        |> range(start: {start}, stop: {stop})
-        |> filter(fn: (r) => r["_measurement"] == "telcotemp")
-        |> filter(fn: (r) => r["_field"] == "temperature")
-        |> filter(fn: (r) => r["cml_id"] == "{cml_id}")
-        |> filter(fn: (r) => r["side"] == "A" or r["side"] == "B")
-        |> pivot(rowKey: ["_time"], columnKey: ["side"], valueColumn: "_value")
-    """.strip()
-
+def _records(client, query, **params):
     try:
-        result = {
-            "rain_intensity": [],
-            "rain_intensity_time": [],
-            "temp_pred_a": [],
-            "temp_pred_b": [],
-            "temp_pred_time": [],
-        }
+        api = current_app.extensions[f"influx_{client}"].query_api()
+        tables = api.query(query, params=params)
+    except Exception as exc:
+        current_app.logger.warning("Influx query failed (%s)", type(exc).__name__)
+        raise QueryFailed from exc
+    for table in tables:
+        yield from table.records
 
-        tables = client_internal.query_api().query(rain_intensity_query)
-        for table in tables:
-            for record in table.records:
-                result["rain_intensity"].append(
-                    round(record.get_value(), 1)
-                    if record.get_value() is not None
-                    else None
-                )
-                result["rain_intensity_time"].append(record.get_time().isoformat())
 
-        df = client_internal.query_api().query_data_frame(temp_pred_query)
-        if df is not None and not df.empty:
-            result["temp_pred_time"] = [t.isoformat() for t in df["_time"]]
+@influxdb.errorhandler(QueryFailed)
+def query_failed(_error):
+    return jsonify(error="Time series unavailable"), 502
 
-            result["temp_pred_a"] = (
-                [None if v is None else float(round(v, 1)) for v in df["A"]]
-                if "A" in df.columns
-                else []
-            )
 
-            result["temp_pred_b"] = (
-                [None if v is None else float(round(v, 1)) for v in df["B"]]
-                if "B" in df.columns
-                else []
-            )
+@influxdb.errorhandler(BadRequest)
+def invalid_request(error):
+    return jsonify(error=error.description), 400
 
-        return jsonify(result)
 
-    except Exception as e:
-        print(e)
-        return jsonify({"error": str(e)}), 500
+def _body():
+    if request.method == "GET":
+        return request.args
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise BadRequest("Expected a JSON object")
+    return data
+
+
+def _timestamp(value):
+    if isinstance(value, str) and len(value) <= 40:
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            pass
+    raise BadRequest("Invalid timestamp")
+
+
+def _window(data, end_key="stop"):
+    start, stop = _timestamp(data.get("start")), _timestamp(data.get(end_key))
+    if not timedelta(0) < stop - start <= timedelta(days=31):
+        raise BadRequest("Expected an increasing interval of at most 31 days")
+    return {"startTime": start, "stopTime": stop}
+
+
+def _link_id(value):
+    if type(value) not in (int, str) or not re.fullmatch(
+        r"[1-9][0-9]{0,9}", str(value)
+    ):
+        raise BadRequest("Invalid link ID")
+    return int(value)
+
+
+def _round(value):
+    return round(value, 1) if value is not None and math.isfinite(value) else None
+
+
+@influxdb.post("/api/wsdata")
+def ws_data():
+    data = _body()
+    station = data.get("ghId")
+    if not isinstance(station, str) or not 1 <= len(station) <= 255:
+        raise BadRequest("Invalid ghId")
+    records = _records(
+        "public",
+        """
+        from(bucket: "chmi_data")
+        |> range(start: startTime, stop: stopTime)
+        |> filter(fn: (r) => (r._measurement == "T" or r._measurement == "SRA10M")
+            and r._field == stationId)
+    """,
+        stationId=station,
+        **_window(data),
+    )
+    result = {"T": [], "SRA10M": []}
+    for record in records:
+        result[record.get_measurement()].append(
+            {"time": record.get_time().isoformat(), "value": record.get_value()}
+        )
+    return jsonify(result)
+
+
+def _predictions(link_id, window):
+    records = _records(
+        "internal",
+        """
+        from(bucket: "telcorain_output")
+        |> range(start: startTime, stop: stopTime)
+        |> filter(fn: (r) => r.cml_id == linkId)
+        |> filter(fn: (r) => (r._measurement == "telcorain" and r._field == "rain_intensity")
+            or (r._measurement == "telcotemp" and r._field == "temperature"
+                and (r.side == "A" or r.side == "B")))
+    """,
+        linkId=str(link_id),
+        **window,
+    )
+    rain = {}
+    temperatures = defaultdict(dict)
+    for record in records:
+        time = record.get_time().isoformat()
+        if record.get_measurement() == "telcorain":
+            rain[time] = _round(record.get_value())
+        else:
+            temperatures[time][record.values["side"]] = _round(record.get_value())
+    times = sorted(temperatures)
+    return {
+        "rain_intensity_time": sorted(rain),
+        "rain_intensity": [rain[t] for t in sorted(rain)],
+        "temp_pred_time": times,
+        "temp_pred_a": [temperatures[t].get("A") for t in times],
+        "temp_pred_b": [temperatures[t].get("B") for t in times],
+    }
+
+
+def _telemetry(link, measurement, window):
+    if (
+        measurement not in SIGNAL_FIELDS
+        or not link.ip_address_A
+        or not link.ip_address_B
+    ):
+        raise BadRequest("Unsupported link configuration")
+    rsl, tsl = SIGNAL_FIELDS[measurement]
+    records = _records(
+        "internal",
+        """
+        from(bucket: "realtime_cbl")
+        |> range(start: startTime, stop: stopTime)
+        |> filter(fn: (r) => r._measurement == technology)
+        |> filter(fn: (r) => r._field == "Teplota" or r._field == rx or r._field == tx)
+        |> filter(fn: (r) => r.agent_host == hostA or r.agent_host == hostB)
+        |> aggregateWindow(every: 10m, fn: mean)
+    """,
+        technology=measurement,
+        hostA=link.ip_address_A,
+        hostB=link.ip_address_B,
+        rx=rsl,
+        tx=tsl or rsl,
+        **window,
+    )
+
+    # Align both ends by timestamp. Missing samples must not shift later points.
+    samples = defaultdict(dict)
+    channels = ["a", "b"]
+    for record in records:
+        time = record.get_time().isoformat()
+        side = "a" if record.values["agent_host"] == link.ip_address_A else "b"
+        field = record.get_field()
+        if (
+            measurement.startswith("ceragon")
+            and field != "Teplota"
+            and "Port 2" in (record.values.get("interface-name") or "")
+        ):
+            side += "2"
+            channels = ["a", "b", "a2", "b2"]
+        samples[time][side, field] = record.get_value()
+
+    def signal(row, channel):
+        received = row.get((channel, rsl))
+        if not tsl:
+            return _round(received)
+        sent = row.get((channel, tsl))
+        return (
+            _round(sent - received)
+            if sent is not None and received is not None
+            else None
+        )
+
+    times = sorted(samples)
+    series = {"time": times}
+    for side in ("a", "b"):
+        series[f"temp_{side}"] = [
+            _round(samples[t].get((side, "Teplota"))) for t in times
+        ]
+    for channel in channels:
+        series[f"trsl_{channel}"] = [signal(samples[t], channel) for t in times]
+    return series
+
+
+@influxdb.post("/api/cmldata")
+@influxdb.post("/api/cmldatapublic")
+@jwt_required()
+def cml_data():
+    full = request.path == "/api/cmldata"
+    required = LinkAccessType.FULL if full else LinkAccessType.BASIC
+    if not current_user.link_access or current_user.link_access_type != required:
+        return jsonify(error="Link access required"), 403
+    data = _body()
+    window = _window(data)
+    link = db.session.get(Link, _link_id(data.get("cmlId")))
+    if not link or not link.technology.influx_mapping:
+        return jsonify(error="Link not found"), 404
+
+    result = (
+        _telemetry(link, link.technology.influx_mapping.measurement, window)
+        if full
+        else {}
+    )
+    result.update(_predictions(link.id, window))
+    return jsonify(result)
 
 
 @influxdb.route("/api/cml-activity", methods=["GET", "POST"])
 @jwt_required()
 def cml_activity():
-    data = request.get_json(silent=True) or {}
-    start = data.get("start") or request.args.get("start")
-    stop = data.get("end") or request.args.get("end")
-    link_ids = data.get("linkIds")
-    activity_type = (data.get("activityType") or request.args.get("activityType") or "rain").strip().lower()
-
-    if not start or not stop:
-        return jsonify({"error": "Missing start or end"}), 400
-    if activity_type not in {"rain", "temp"}:
-        return jsonify({"error": "Invalid activityType"}), 400
-
-    stop_dt = _parse_iso_datetime(stop)
-    if stop_dt is None:
-        return jsonify({"error": "Invalid end timestamp"}), 400
-
-    start_dt = _parse_iso_datetime(start)
-    if start_dt is None:
-        return jsonify({"error": "Invalid start timestamp"}), 400
-
-    probe_minutes = (
-        RAIN_ACTIVITY_PROBE_MINUTES
-        if activity_type == "rain"
-        else TEMP_ACTIVITY_PROBE_MINUTES
+    if not current_user.link_access:
+        return jsonify(error="Link access required"), 403
+    data = _body()
+    window = _window(data, "end")
+    kind = data.get("activityType", "rain")
+    if kind not in ("rain", "temp"):
+        raise BadRequest("Invalid activityType")
+    minutes, measurement, field = (
+        (30, "telcorain", "rain_intensity")
+        if kind == "rain"
+        else (120, "telcotemp", "temperature")
     )
-    probe_stop_dt = stop_dt
-    probe_start_dt = max(
-        start_dt,
-        stop_dt - timedelta(minutes=probe_minutes),
+    window["startTime"] = window["stopTime"] - min(
+        timedelta(minutes=minutes), window["stopTime"] - window["startTime"]
     )
-    probe_start = probe_start_dt.isoformat().replace("+00:00", "Z")
-    probe_stop = probe_stop_dt.isoformat().replace("+00:00", "Z")
-
     query = (
-        select(Link)
-        .options(selectinload(Link.technology).selectinload(Technology.influx_mapping))
+        select(Link.id)
         .join(Link.technology)
         .where(Technology.influx_mapping_id.is_not(None))
     )
-    if link_ids:
-        query = query.where(Link.id.in_(link_ids))
-    links = db.session.execute(query).scalars().all()
-
-    link_ids_as_text = {str(link.id) for link in links}
-
-    if activity_type == "rain":
-        measurement = "telcorain"
-        field = "rain_intensity"
-    else:
-        measurement = "telcotemp"
-        field = "temperature"
-
-    try:
-        if not link_ids_as_text:
-            return jsonify(
-                {
-                    "activity": {},
-                    "summary": {
-                        "total": 0,
-                        "active": 0,
-                        "inactive": 0,
-                        "groups": 0,
-                        "probe_start": probe_start,
-                        "probe_stop": probe_stop,
-                        "activity_type": activity_type,
-                    },
-                }
-            )
-
-        flux_query = f"""
+    if "linkIds" in data:
+        ids = data.getlist("linkIds") if request.method == "GET" else data["linkIds"]
+        if not isinstance(ids, list) or len(ids) > 50000:
+            raise BadRequest("Invalid linkIds")
+        query = query.where(Link.id.in_([_link_id(value) for value in ids]))
+    activity = {str(value): False for value in db.session.scalars(query)}
+    if activity:
+        records = _records(
+            "activity",
+            """
             from(bucket: "telcorain_output")
-            |> range(start: {probe_start}, stop: {probe_stop})
-            |> filter(fn: (r) => r["_measurement"] == "{_flux_string(measurement)}")
-            |> filter(fn: (r) => r["_field"] == "{_flux_string(field)}")
-            |> keep(columns: ["cml_id", "_time"])
-        """.strip()
-
-        tables = client_internal_activity.query_api().query(flux_query)
-        active_link_ids = {
-            record.values.get("cml_id")
-            for table in tables
-            for record in table.records
-            if record.values.get("cml_id") in link_ids_as_text
-        }
-
-        activity = {}
-        active_count = 0
-        inactive_count = 0
-
-        for link in links:
-            is_active = str(link.id) in active_link_ids
-            activity[str(link.id)] = is_active
-            if is_active:
-                active_count += 1
-            else:
-                inactive_count += 1
-
-        return jsonify(
-            {
-                "activity": activity,
-                "summary": {
-                    "total": len(activity),
-                    "active": active_count,
-                    "inactive": inactive_count,
-                    "groups": 1,
-                    "probe_start": probe_start,
-                    "probe_stop": probe_stop,
-                    "activity_type": activity_type,
-                },
-            }
+            |> range(start: startTime, stop: stopTime)
+            |> filter(fn: (r) => r._measurement == product and r._field == metric)
+            |> last()
+            |> keep(columns: ["cml_id"])
+        """,
+            product=measurement,
+            metric=field,
+            **window,
         )
-    except Exception as e:
-        print(e)
-        return jsonify({"error": str(e)}), 500
+        for record in records:
+            key = record.values.get("cml_id")
+            if key in activity:
+                activity[key] = True
+    active = sum(activity.values())
+    return jsonify(
+        activity=activity,
+        summary={
+            "total": len(activity),
+            "active": active,
+            "inactive": len(activity) - active,
+            "groups": int(bool(activity)),
+            "activity_type": kind,
+            "probe_start": window["startTime"].isoformat().replace("+00:00", "Z"),
+            "probe_stop": window["stopTime"].isoformat().replace("+00:00", "Z"),
+        },
+    )

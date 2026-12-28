@@ -1,3 +1,4 @@
+import hmac
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -6,6 +7,15 @@ from flask_jwt_extended import create_access_token
 
 SESSION_ID_CLAIM = "sid"
 SESSION_EXP_CLAIM = "session_exp"
+
+
+def credential_stamp(user) -> str:
+    # Bind the session to the stored password without putting the hash in the JWT.
+    return hmac.digest(
+        current_app.config["JWT_SECRET_KEY"].encode(),
+        f"{user.id}:{user.is_admin}:{user.password}".encode(),
+        "sha256",
+    ).hex()
 
 
 def utc_now() -> datetime:
@@ -40,7 +50,13 @@ def should_refresh_token(jwt_data: dict) -> bool:
     return expires_at <= utc_now() + refresh_threshold
 
 
-def create_session_access_token(identity, fresh: bool, session_id: str | None = None, session_expires_at: datetime | None = None) -> tuple[str, int, int, str]:
+def create_session_access_token(
+    identity,
+    fresh: bool,
+    credential: str | None = None,
+    session_id: str | None = None,
+    session_expires_at: datetime | None = None,
+) -> tuple[str, int, int, str]:
     now = utc_now()
 
     if session_id is None:
@@ -53,10 +69,16 @@ def create_session_access_token(identity, fresh: bool, session_id: str | None = 
         identity=identity,
         fresh=fresh,
         additional_claims={
+            "credential": credential or credential_stamp(identity),
             SESSION_ID_CLAIM: session_id,
             SESSION_EXP_CLAIM: to_timestamp(session_expires_at),
         },
     )
 
     access_expires_at = now + current_app.config["JWT_ACCESS_TOKEN_EXPIRES"]
-    return access_token, to_timestamp(access_expires_at), to_timestamp(session_expires_at), session_id
+    return (
+        access_token,
+        to_timestamp(access_expires_at),
+        to_timestamp(session_expires_at),
+        session_id,
+    )

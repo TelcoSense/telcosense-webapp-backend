@@ -1,4 +1,3 @@
-from backend import create_app
+"""Retired entry point retained to prevent accidental worker startup."""
 
-app, celery = create_app()
-app.app_context().push()
+raise SystemExit("Historic rain calculations are disabled")

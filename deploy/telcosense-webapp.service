@@ -1,0 +1,27 @@
+[Unit]
+Description=TelcoSense web API
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/telcosense-webapp/current/.venv/bin/python
+
+[Service]
+User=telcosense-webapp
+Group=telcosense-webapp
+WorkingDirectory=/opt/telcosense-webapp/current
+Environment=TELCOSENSE_CONFIG=/etc/telcosense-webapp/config.ini
+StateDirectory=telcosense-webapp
+StateDirectoryMode=0700
+Environment=TELCOSENSE_SECURITY_DB=/var/lib/telcosense-webapp/security.sqlite
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/telcosense-webapp/current/.venv/bin/python serve.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target

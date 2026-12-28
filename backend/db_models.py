@@ -1,9 +1,17 @@
 from datetime import datetime, timezone
 from enum import Enum
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy import Enum as SqlEnum
-from sqlalchemy import Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend import db
@@ -63,7 +71,7 @@ class Calculation(db.Model):
     shared: Mapped[bool] = mapped_column(Boolean, default=False)
 
     created_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.now(timezone.utc)
+        DateTime, default=lambda: datetime.now(timezone.utc)
     )
 
     start: Mapped[datetime] = mapped_column(DateTime, nullable=False)
@@ -83,9 +91,7 @@ class AuthBlocklist(db.Model):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    jti: Mapped[str | None] = mapped_column(
-        String(36), unique=True, nullable=True
-    )
+    jti: Mapped[str | None] = mapped_column(String(36), unique=True, nullable=True)
     session_id: Mapped[str | None] = mapped_column(
         String(36), nullable=True, index=True
     )

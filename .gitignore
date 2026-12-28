@@ -1,4 +1,7 @@
 config.ini
+/config.*.ini
+/config.*.ini.*
+/REVIEW.md
 
 .vscode/
 migrations/
@@ -11,3 +14,9 @@ intensities_json/
 sum/
 sum_json/
 *.pyc
+
+.venv/
+.env
+__pycache__/
+
+/instance/

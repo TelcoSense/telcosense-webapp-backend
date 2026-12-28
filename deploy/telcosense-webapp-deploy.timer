@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for TelcoSense frontend and backend updates
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

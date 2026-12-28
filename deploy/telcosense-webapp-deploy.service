@@ -1,0 +1,15 @@
+[Unit]
+Description=Deploy TelcoSense web application and API from GitHub main
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=telcosense-webapp-deploy
+Group=telcosense-webapp-deploy
+Environment=HOME=/var/lib/telcosense-webapp-deploy
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=/opt/telcosense-webapp
+ExecStart=/usr/local/libexec/telcosense-webapp-deploy
+TimeoutStartSec=10min
+PrivateTmp=true

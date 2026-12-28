@@ -65,11 +65,11 @@ def midpoint_xy(x1, y1, x2, y2):
 def links():
     user: User | None = current_user
 
-    if not user:
+    if not user or not user.link_access:
         return jsonify([])
 
     # Logged in user with full link access -> return full link data
-    if user.link_access and user.link_access_type == LinkAccessType.FULL:
+    if user.link_access_type == LinkAccessType.FULL:
         query = (
             select(Link)
             .options(
@@ -124,7 +124,7 @@ def links():
             ]
         )
 
-    # Logged in users without full link access -> return only id + midpoint
+    # Basic access includes only the id and midpoint.
     query = (
         select(Link)
         .options(

@@ -1,16 +1,18 @@
+import secrets
+
 from flask import Flask, request
 from flask_bcrypt import Bcrypt
 from flask_cors import CORS
 from flask_jwt_extended import (
     JWTManager,
+    current_user,
     get_jwt,
-    get_jwt_identity,
     set_access_cookies,
 )
 from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
 
-from backend.app_config import Config
+from backend.app_config import Config, load_settings
 from backend.auth_utils import (
     SESSION_EXP_CLAIM,
     SESSION_ID_CLAIM,
@@ -19,7 +21,7 @@ from backend.auth_utils import (
     should_refresh_token,
     utc_now,
 )
-from backend.celery_utils import make_celery
+from backend.version import REVISION, version
 
 db = SQLAlchemy()
 bcrypt = Bcrypt()
@@ -28,38 +30,55 @@ cors = CORS()
 migrate = Migrate()
 
 
-def create_app():
+def create_app(settings=None):
     app = Flask(__name__)
     app.config.from_object(Config)
+    app.config.update(load_settings() if settings is None else settings)
 
     db.init_app(app)
     bcrypt.init_app(app)
+    app.extensions["dummy_password_hash"] = bcrypt.generate_password_hash(
+        secrets.token_urlsafe(24)
+    )
     jwt.init_app(app)
     cors.init_app(
         app,
         supports_credentials=True,
-        origins=["http://127.0.0.1:3001"],
+        origins=app.config["CORS_ORIGINS"],
         expose_headers=["X-Token-Expires", "X-Session-Expires"],
     )
     # db migrations
     migrate.init_app(app, db)
 
-    celery = make_celery(app)
-    celery.set_default()
-
     from backend.auth import auth
     from backend.chmi_img import chmi_img
-    from backend.historic import historic
-    from backend.influxdb import influxdb
+    from backend.historic_disabled import historic_disabled
+    from backend.influxdb import influxdb, init_clients
     from backend.mariadb import mariadb
-    from backend.telcosense_img import telcosense_img
 
     app.register_blueprint(auth)
     app.register_blueprint(chmi_img)
     app.register_blueprint(influxdb)
     app.register_blueprint(mariadb)
-    app.register_blueprint(telcosense_img)
-    app.register_blueprint(historic)
+    app.register_blueprint(historic_disabled)
+    from backend.security import init_security
+
+    init_clients(app)
+    init_security(app)
+
+    @app.get("/api/version")
+    def app_version():
+        return {"version": version()}
+
+    @app.get("/healthz")
+    def health():
+        return REVISION
+
+    @app.after_request
+    def secure_response(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.after_request
     def refresh_expiring_jwts(response):
@@ -70,10 +89,10 @@ def create_app():
             if request.path in {"/api/login-check", "/api/token-info", "/api/logout"}:
                 return response
 
-            identity = get_jwt_identity()
+            identity = current_user
 
             # no authenticated identity present
-            if identity is None:
+            if not identity or response.status_code >= 400:
                 return response
 
             session_expires_at = get_session_expires_at(jwt_data)
@@ -89,11 +108,14 @@ def create_app():
             from backend.auth import revoke_token
 
             revoke_token(jwt_data=jwt_data, reason="rotated", revoke_session=False)
-            access_token, access_exp, session_exp, _session_id = create_session_access_token(
-                identity=identity,
-                fresh=False,
-                session_id=jwt_data.get(SESSION_ID_CLAIM),
-                session_expires_at=session_expires_at,
+            access_token, access_exp, session_exp, _session_id = (
+                create_session_access_token(
+                    identity=jwt_data["sub"],
+                    credential=jwt_data["credential"],
+                    fresh=False,
+                    session_id=jwt_data.get(SESSION_ID_CLAIM),
+                    session_expires_at=session_expires_at,
+                )
             )
             set_access_cookies(response, access_token)
             response.headers["X-Token-Expires"] = str(access_exp)
@@ -104,4 +126,4 @@ def create_app():
 
         return response
 
-    return app, celery
+    return app

@@ -1,14 +1,19 @@
-from sqlalchemy import create_engine, text
+"""Create an empty application database only when it does not exist."""
 
-from backend.app_config import DB_SERVER_CONNECTION_STRING, db_name
+from sqlalchemy import create_engine
 
-engine = create_engine(DB_SERVER_CONNECTION_STRING)
-with engine.connect() as conn:
-    conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
-    conn.execute(
-        text(
-            f"CREATE DATABASE IF NOT EXISTS {db_name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+from backend.app_config import database_url, read_config
+
+
+def main():
+    url = database_url(read_config())
+    engine = create_engine(url._replace(database=None))
+    name = engine.dialect.identifier_preparer.quote_identifier(url.database)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            f"CREATE DATABASE IF NOT EXISTS {name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
         )
-    )
-    conn.commit()
-engine.dispose()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1 @@
+telcosense-webapp-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart telcosense-webapp.service
