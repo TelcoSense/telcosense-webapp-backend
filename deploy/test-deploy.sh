@@ -4,10 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-export PATH="$tmp/bin:$PATH" HOME="$tmp/home"
+export PATH="$tmp/bin:$PATH" HOME="$tmp/home" GIT_ALLOW_PROTOCOL=file
 mkdir -p "$tmp"/{bin,home,vm,origin/backend,origin/tests,origin/deploy}
 sed -e "s|^cd /opt/telcosense-webapp$|cd $tmp/vm|" -e "s|^repo=.*|repo=$tmp/origin|" \
-    -e "s|^frontend_repo=.*|frontend_repo=$tmp/web|" -e "s|^design_repo=.*|design_repo=$tmp/design|" \
+    -e "s|^frontend_repo=.*|frontend_repo=$tmp/web|" \
     deploy/deploy.sh > "$tmp/deploy.sh"
 cp .gitattributes "$tmp/origin/"
 cd "$tmp"
@@ -26,10 +26,10 @@ cat > bin/bun <<'BUN'
 #!/bin/bash
 set -eu
 case "$*" in
-    'run design:export') grep -qx pinned vendor/telcosense-design/source ;;
     'install --ignore-scripts --frozen-lockfile') test -f bun.lock ;;
     '--bun run build')
         [[ ! -e broken ]]
+        grep -qx exported src/ui/components.css
         mkdir dist
         cp version dist/index.html
         ;;
@@ -57,14 +57,9 @@ save() {
     git -C "$1" add .
     git -C "$1" -c user.name=Test -c user.email=test@example.org commit -qm "$2"
 }
-git init -q -b main design
-echo pinned > design/source
-save design pinned
 git init -q -b main web
-git clone -q "$tmp/design" web/vendor/telcosense-design
-git -C web update-index --add --cacheinfo "160000,$(git -C design rev-parse HEAD),vendor/telcosense-design"
-echo updated > design/source
-save design newer
+mkdir -p web/src/ui
+echo exported > web/src/ui/components.css
 touch web/bun.lock
 echo '$Format:%H$' > web/version
 echo 'version export-subst' > web/.gitattributes

@@ -2,10 +2,10 @@
 
 A systemd timer checks the public frontend and backend `main` branches
 over HTTPS every minute. A change to either builds a paired release.
-The private design submodule uses a read-only SSH deploy key and the
-exact revision recorded in the frontend.
+The frontend includes the exported TelcoSense styles, fonts and logos.
+The VM needs no SSH key, GitHub token or access to the design repository.
 The web API runs under Waitress on `127.0.0.1:5001`. The radar API keeps
-`127.0.0.1:5000`. No inbound webhook or GitHub token is needed.
+`127.0.0.1:5000`. No inbound webhook is needed.
 Protect `main` and review updates before merging. Anyone who can change the
 deployed application can use the runtime account's database privileges.
 
@@ -13,12 +13,12 @@ deployed application can use the runtime account's database privileges.
 
 Use Debian or Ubuntu with systemd and Python 3.10 through 3.13. Install [Bun](https://bun.sh/) for Linux first. The build was tested with
 Bun 1.3.12 and needs no separate Node installation. The VM needs outbound
-HTTPS, SSH to GitHub and an existing nginx HTTPS site. The updater always
+HTTPS and an existing nginx HTTPS site. The updater always
 fetches GitHub, even when installed from another checkout.
 
 ```sh
 sudo apt update
-sudo apt install python3 python3-venv git curl ca-certificates sudo tar openssh-client nginx
+sudo apt install python3 python3-venv git curl ca-certificates sudo tar nginx
 # Skip this copy if Bun is already installed here.
 sudo install -m 0755 "$(command -v bun)" /usr/local/bin/bun
 git clone https://github.com/TelcoSense/telcosense-webapp-backend.git
@@ -26,10 +26,6 @@ cd telcosense-webapp-backend
 sudo bash deploy/install.sh
 sudoedit /etc/telcosense-webapp/config.ini
 ```
-
-Add the printed public key to the [design repository deploy keys](https://github.com/TelcoSense/telcosense-design/settings/keys)
-with write access disabled. Keep the private key on this VM.
-The installer preserves the key on subsequent runs.
 
 The installer creates separate runtime and updater users, installs a
 root-owned updater script and grants its user permission to restart only
@@ -160,7 +156,7 @@ trusted checkout. Review and include the matching Linux wheel checksums
 in `deploy/requirements.lock`. The updater uses pip hash verification.
 
 Each revision pair gets a virtual environment, a dependency check and the
-backend tests. Bun exports the design package, installs the frozen lockfile,
+backend tests. Bun installs dependencies from the frozen lockfile,
 type-checks and builds the frontend. The public directory contains only built
 assets. Both versions use Git commit IDs. Bump `backend/version.py` and the
 frontend `package.json` independently for new releases. A failed build leaves the running release in place.

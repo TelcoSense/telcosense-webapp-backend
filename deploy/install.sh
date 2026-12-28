@@ -3,7 +3,7 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 (( EUID == 0 )) || { echo "Run with sudo bash deploy/install.sh" >&2; exit 1; }
 cd "$(dirname "$0")"
-for tool in git curl tar python3 sudo visudo systemctl useradd runuser ssh-keygen; do
+for tool in git curl tar python3 sudo visudo systemctl useradd; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 [[ -x /usr/local/bin/bun ]] || { echo "Install Bun in /usr/local/bin/bun first" >&2; exit 1; }
@@ -19,12 +19,6 @@ for user in "$app" "$updater"; do
     [[ $(id -u "$user") != 0 && $(id -gn "$user") == "$user" ]]
 done
 install -d -o "$updater" -g "$updater" -m 0700 "/var/lib/$updater"
-keys="/var/lib/$updater/.ssh"
-install -d -o "$updater" -g "$updater" -m 0700 "$keys"
-if [[ ! -f "$keys/id_ed25519" ]]; then
-    runuser -u "$updater" -- ssh-keygen -q -t ed25519 -N '' -C "$updater" -f "$keys/id_ed25519"
-fi
-install -m 0644 github_known_hosts "/etc/$updater.github_known_hosts"
 install -d -o "$updater" -g "$updater" -m 0755 "/opt/$app"
 install -d -o root -g "$app" -m 0750 "/etc/$app"
 install -m 0644 nginx-http.conf nginx-site.conf "/etc/$app/"
@@ -37,6 +31,4 @@ install -m 0440 "$updater.sudoers" "/etc/sudoers.d/$updater"
 install -m 0644 "$app.service" "$updater.service" "$updater.timer" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable "$app.service"
-echo "Add this public key as a read-only deploy key on TelcoSense/telcosense-design"
-cat "$keys/id_ed25519.pub"
 echo "Edit /etc/$app/config.ini before starting $updater.service. See deploy/README.md."

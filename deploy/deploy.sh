@@ -4,9 +4,7 @@ umask 022
 cd /opt/telcosense-webapp
 repo=https://github.com/TelcoSense/telcosense-webapp-backend.git
 frontend_repo=https://github.com/TelcoSense/telcosense-webapp-frontend.git
-design_repo=git@github.com:TelcoSense/telcosense-design.git
 export GIT_TERMINAL_PROMPT=0 PIP_DISABLE_PIP_VERSION_CHECK=1
-export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/telcosense-webapp-deploy.github_known_hosts -o IdentitiesOnly=yes -i $HOME/.ssh/id_ed25519"
 unit=telcosense-webapp.service
 release_pattern='^releases/[0-9a-f]{40}(-[0-9a-f]{40})?$'
 
@@ -17,23 +15,14 @@ fetch_main() {
 }
 
 build_frontend() (
-    # Keep the design checkout and all build inputs outside the public directory.
+    # The public frontend archive includes the exported design files.
     umask 077
-    local work pin design_cache
+    local work
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
-    design_cache="$HOME/design.git"
-    pin=$(git -C frontend rev-parse --verify "$frontend_commit:vendor/telcosense-design")
-    [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
-    if [[ ! -d "$design_cache" ]]; then git init --quiet --bare "$design_cache"; fi
-    if ! git -C "$design_cache" cat-file -e "$pin^{commit}" 2>/dev/null; then
-        git -C "$design_cache" fetch --quiet --no-tags "$design_repo" "$pin"
-    fi
     git -C frontend archive "$frontend_commit" | tar -x -C "$work"
-    git -C "$design_cache" archive "$pin" | tar -x -C "$work/vendor/telcosense-design"
     (
         cd "$work"
-        bun run design:export
         bun install --ignore-scripts --frozen-lockfile
         bun --bun run build
         test -s dist/index.html
