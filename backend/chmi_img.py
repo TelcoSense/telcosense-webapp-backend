@@ -1,6 +1,7 @@
 """Public map layers and authenticated dry-wet data from the local radar API."""
 
 import re
+from datetime import date
 
 import requests
 from flask import Blueprint, Response, abort, current_app, jsonify, request
@@ -17,8 +18,8 @@ PRODUCTS = {
     "raincz": "raincz",
     "rainsum": "rainsum",
     "tempcz": "tempcz",
+    "tempref": "tempref",
 }
-FUTURE_PRODUCTS = {"raincz", "rainsum", "tempcz", "drywet"}
 PNG = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,250}\.png", re.ASCII)
 
 
@@ -48,7 +49,7 @@ def _list(datatype):
     }
     try:
         with _get(path, params=params) as upstream:
-            if upstream.status_code == 404 and product in FUTURE_PRODUCTS:
+            if upstream.status_code == 404 and product == "drywet":
                 return jsonify([])
             if upstream.status_code != 200:
                 return _error(upstream.status_code)
@@ -76,6 +77,32 @@ def proxy_list(datatype):
     if datatype not in PRODUCTS:
         abort(404)
     return _list(datatype)
+
+
+@chmi_img.get("/api/<datatype>/availability")
+def proxy_availability(datatype):
+    if datatype not in PRODUCTS:
+        abort(404)
+    try:
+        with _get(f"{PRODUCTS[datatype]}/availability") as upstream:
+            if upstream.status_code != 200:
+                return _error(upstream.status_code)
+            data = upstream.json()
+            if not isinstance(data, dict):
+                return _error(502)
+            expected, days = data.get("expected"), data.get("days")
+            if type(expected) is not int or not 1 <= expected <= 1440:
+                return _error(502)
+            if not isinstance(days, dict) or any(
+                date.fromisoformat(day).isoformat() != day
+                or type(count) is not int
+                or not 0 <= count <= expected
+                for day, count in days.items()
+            ):
+                return _error(502)
+            return jsonify(expected=expected, days=days)
+    except (requests.RequestException, ValueError):
+        return _error(502)
 
 
 @chmi_img.get("/api/<datatype>/<filename>")

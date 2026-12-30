@@ -17,6 +17,7 @@ QUERY_ENDPOINTS = {
     "mariadb.links",
     "mariadb.get_weather_stations",
     "chmi_img.proxy_list",
+    "chmi_img.proxy_availability",
     "chmi_img.proxy_drywet",
 }
 

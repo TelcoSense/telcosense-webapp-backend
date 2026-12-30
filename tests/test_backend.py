@@ -478,6 +478,7 @@ class ImageTests(unittest.TestCase):
             "temperature",
             "raincz",
             "tempcz",
+            "tempref",
             "rainsum",
         ):
             with self.client.get(f"/api/{layer}/latest") as result:
@@ -492,10 +493,68 @@ class ImageTests(unittest.TestCase):
                 self.get.call_args.args[0].endswith("/temperature/frame.png")
             )
 
+    def test_output_urls_preserve_duplicate_times_and_hide_server_paths(self):
+        self.response._content = (
+            b'[{"url":"/rainsum/2026-12-29_1820_0.000.png","rain_score":0,"path":"local"},'
+            b'{"url":"/rainsum/2026-12-29_1820_0.001.png","rain_score":0.001}]'
+        )
+        result = self.client.get("/api/rainsum/list?day=latest&include_path=1")
+        self.assertEqual([frame["rain_score"] for frame in result.json], [0, 0.001])
+        self.assertNotEqual(result.json[0]["url"], result.json[1]["url"])
+        self.assertNotIn("path", result.json[0])
+        self.assertEqual(self.get.call_args.kwargs["params"], {"day": "latest"})
+
+    def test_daily_availability(self):
+        self.response._content = (
+            b'{"expected":24,"days":{"2025-01-03":12},"path":"local"}'
+        )
+        for layer in (
+            "tempcz",
+            "tempref",
+            "tempchmi",
+            "raincz",
+            "rainsum",
+            "merge1h",
+            "maxz",
+            "pseudocappi2km",
+        ):
+            result = self.client.get(f"/api/{layer}/availability?include_path=1")
+            self.assertEqual(result.json, {"expected": 24, "days": {"2025-01-03": 12}})
+            product = "temperature" if layer == "tempchmi" else layer
+            self.assertEqual(
+                self.get.call_args.args[0],
+                f"http://127.0.0.1:5000/api/{product}/availability",
+            )
+            self.assertIsNone(self.get.call_args.kwargs["params"])
+        self.get.reset_mock()
+        for layer in ("unknown", "drywet"):
+            self.assertEqual(
+                self.client.get(f"/api/{layer}/availability").status_code, 404
+            )
+        self.get.assert_not_called()
+
+    def test_availability_errors_and_empty_archive(self):
+        url = "/api/tempref/availability"
+        self.response._content = b'{"expected":24,"days":{}}'
+        self.assertEqual(self.client.get(url).json, {"expected": 24, "days": {}})
+        for body in (
+            b"[]",
+            b"{}",
+            b'{"expected":24,"days":{"2026-02-29":1}}',
+            b'{"expected":24,"days":{"2026-02-28":25}}',
+            b"private details",
+        ):
+            self.response._content = body
+            self.assertEqual(self.client.get(url).status_code, 502)
+        self.response.status_code = 503
+        self.assertEqual(self.client.get(url).status_code, 503)
+        self.get.side_effect = requests.Timeout("private error")
+        self.assertEqual(self.client.get(url).status_code, 502)
+
     def test_unavailable_layers_and_errors(self):
         self.response.status_code = 404
         self.assertEqual(self.client.get("/api/maxz/list").status_code, 404)
-        self.assertEqual(self.client.get("/api/raincz/list").json, [])
+        self.assertEqual(self.client.get("/api/raincz/list").status_code, 404)
         self.response.status_code = 302
         self.assertEqual(self.client.get("/api/maxz/latest").status_code, 502)
         self.response.status_code = 200

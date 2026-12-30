@@ -1,7 +1,7 @@
 import re
 from pathlib import Path
 
-RELEASE = "1.0.0"
+RELEASE = "1.1.0"
 _revision_file = Path(__file__).resolve().parent.parent / "REVISION"
 REVISION = _revision_file.read_text().strip() if _revision_file.is_file() else "dev"
 

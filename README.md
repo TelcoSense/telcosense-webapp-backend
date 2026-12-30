@@ -75,13 +75,17 @@ on the same VM. Configure one loopback origin with `CHMI_IMG_API`.
 | --- | --- |
 | `maxz`, `pseudocappi2km`, `merge1h` | Same name |
 | `tempchmi` and `temperature` | `temperature` |
-| `raincz`, `rainsum`, `tempcz` | Same name, pending upstream support |
+| `raincz`, `rainsum`, `tempcz`, `tempref` | Same name |
 
 Use `/api/maxz/list?day=latest` or supply ISO timestamps in `start` and `end`.
 Use `/api/maxz/latest` for the newest PNG. Frame URLs are relative to the
-frontend API base. Image lists keep scores and omit server paths. Future
-product lists and the authenticated `/api/drywet` return empty arrays on
-an upstream 404. Upstream outages still produce errors.
+frontend API base. Image lists keep scores and omit server paths. The authenticated
+`/api/drywet` returns an empty array on an upstream 404.
+
+For each public layer, `/api/<layer>/availability` returns the radar service's
+expected slots per UTC day and the occupied slot counts by date from 2025.
+An empty archive has an empty `days` object. An unavailable source returns
+an error. The web app never needs direct access to the image folders.
 
 Historic rain jobs are paused. Signed-in users see an empty calculation
 list. Starting or deleting a job returns HTTP 503. Historic file routes
